@@ -1,4 +1,4 @@
-install = "pip install -r requirements.txt"
+install = "python --version"   # nothing to install: pypdf is vendored in 29-document-intake/vendor/
 run     = "python -m harness.runner --out results.json"
 results = "results.json"
 instances = ["suryodaya", "keystone"]

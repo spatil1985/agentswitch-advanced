@@ -1,1 +1,2 @@
-pypdf==6.21.4
+# Nothing to install. pypdf 6.21.4 is vendored in 29-document-intake/vendor/
+# and intake/pdf_guard.py loads it from there.

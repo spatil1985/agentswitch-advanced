@@ -23,7 +23,7 @@ import eval_harness.__main__ as harness
 from eval_harness.platform import PlatformReader
 from eval_harness.scorer import row_for, score_trial
 from eval_harness.settings import MODEL_VARIABLES, OPTIONAL_MODEL_VARIABLES, SettingsMissing, load_settings
-from eval_harness.suite import Suite, Task, load_suite
+from eval_harness.suite import GraderSpec, Suite, Task, load_suite
 from eval_harness.trial import SYSTEM_VARIABLES, TrialRecord, agent_environment, run_agent
 
 SEAT = Path(__file__).resolve().parent.parent
@@ -67,6 +67,9 @@ class FakePlatform:
         entity, _, record_id = path.removeprefix("/api/").partition("/")
         if entity == self.broken_entity:
             return httpx2.Response(500, json={"detail": "fake server error"})
+        if entity == "SalesOrder" and not record_id:  # rows for the recount capture
+            orders = [{"id": "so-1", "docstatus": 1, "invoiced_status": "unbilled", "date": "2026-10-01"}]
+            return httpx2.Response(200, json={"data": orders, "total": len(orders)})
         if entity != "Party":
             return httpx2.Response(404, json={"detail": "no such entity"})
         if record_id:
@@ -229,6 +232,30 @@ def test_a_failed_read_in_one_task_does_not_stop_the_next(platform: FakePlatform
     assert rows[1]["passed"] is True
 
 
+def test_recount_task_saves_the_rows_before_and_after_the_agent(
+    platform: FakePlatform, tmp_path: Path
+) -> None:
+    good = load_suite(SEAT / "suites" / "example").tasks[0]
+    spec = GraderSpec(name="recount", answer="orders_not_invoiced", days=7)
+    recount = good.model_copy(update={"id": "example.recount", "graders": [*good.graders, spec]})
+    run(suite_with("ok", tasks=[recount]), tmp_path)
+    pop = saved_record(tmp_path, "example.recount")["population"]["orders_not_invoiced"]
+    assert pop["entity"] == "SalesOrder" and pop["as_of"]
+    assert (
+        pop["before"]
+        == pop["after"]
+        == [
+            {
+                "id": "so-1",
+                "docstatus": 1,
+                "invoiced_status": "unbilled",
+                "date": "2026-10-01",
+                "_party_id_display": None,
+            }
+        ]
+    )
+
+
 def test_main_without_settings_still_writes_results(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     for name in CONTRACT:
         monkeypatch.delenv(name, raising=False)
@@ -261,3 +288,33 @@ def test_sample_agent_refuses_to_start_without_the_given_model_endpoint() -> Non
         timeout=60,
     )
     assert reply.returncode == 4 and "OPENAI_BASE_URL" in reply.stderr
+
+
+def test_agent_command_not_found_is_reported_loudly(
+    platform: FakePlatform, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """28 Nov: a missing agent script gave 24 rows of exit code 127 that read as real fails."""
+    missing = example_with_agent("sh /no/such/folder/agent.sh")
+    rows = run(missing, tmp_path)
+    assert all(r["evidence"].startswith("infrastructure: agent exited with code 127") for r in rows)
+    err = capsys.readouterr().err
+    assert f"NOTHING WAS JUDGED: {len(rows)} of {len(rows)} tasks did not run" in err
+
+
+def test_wrong_ids_stand_in_is_judged_and_fails_every_seat31_task(
+    platform: FakePlatform, tmp_path: Path
+) -> None:
+    seat31 = load_suite(SEAT / "suites" / "seat31")
+    wrong = seat31.model_copy(
+        update={"agent": "sh scripts/stand_in_agents/wrong_ids.sh", "task_minutes": 0.5}
+    )
+    rows = run(wrong, tmp_path)
+    assert len(rows) == len(seat31.tasks) and not any(r["passed"] for r in rows)
+    # the fake platform has 1 order and the refusal tasks need 3, so only the recount rows are judged here
+    recount = [r for r in rows if "recount=" in r["evidence"]]
+    assert len(recount) == 9
+    assert all("extra=['not-a-real-order']" in r["evidence"] for r in recount)
+
+
+def example_with_agent(agent: str) -> Suite:
+    return load_suite(SEAT / "suites" / "example").model_copy(update={"agent": agent, "task_minutes": 0.5})
